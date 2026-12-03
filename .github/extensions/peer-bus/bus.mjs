@@ -1,5 +1,6 @@
 // Peer-bus core. A channel is a GitHub issue; messages are new comments on it, each session keeps a
-// status-heartbeat comment there, and GitHub Alive pushes changes. See the Schema section of README.md.
+// status-heartbeat comment there, and GitHub Alive pushes changes. A session is in at most one channel.
+// See the Schema section of README.md.
 
 import { AliveWatcher } from "./alive.mjs";
 import {
@@ -28,7 +29,7 @@ import {
     validateSessionName,
 } from "./protocol.mjs";
 
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 const MAX_CATCH_UP = 20;
 const MAX_INDEXED_MESSAGES = 1000;
 const MAX_PENDING_RECEIPTS = 50;
@@ -43,6 +44,22 @@ const truncate = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}�
 const repoFromUrl = (url) => /^https:\/\/[^/]+\/([^/]+\/[^/]+)\/issues\/\d+/.exec(url ?? "")?.[1];
 const isChannelEntry = (c) => c && typeof c === "object" && typeof c.repo === "string" && Number.isInteger(c.number) && c.number > 0;
 const isScopeError = (error) => error?.status === 403 || /scope/i.test(error?.message ?? "");
+const NO_CHANNEL = "This session isn't in a channel. Join one with peer_channel_join, or create one with peer_channel_create.";
+
+// Upgrades saved state to the current version. Version 2 allowed several channels: the most recently joined
+// one is kept, and the rest are returned as `retired` so the session can leave them. Returns null if unusable.
+function migrate(saved) {
+    if (!saved.name || typeof saved.name !== "string") return null;
+    const trusted = Array.isArray(saved.trusted) ? saved.trusted : [];
+    if (saved.version === STATE_VERSION) {
+        return { state: { ...saved, trusted, channel: isChannelEntry(saved.channel) ? saved.channel : null }, retired: [] };
+    }
+    if (saved.version !== 2) return null;
+    const channels = (Array.isArray(saved.channels) ? saved.channels : []).filter(isChannelEntry);
+    const last = channels.at(-1);
+    const channel = last ? { ...last, cursor: saved.cursors?.[issueKey(last)] ?? null } : null;
+    return { state: { version: STATE_VERSION, name: saved.name, trusted, channel }, retired: channels.slice(0, -1) };
+}
 
 function channelBody(about) {
     const lines = [
@@ -73,10 +90,13 @@ export class PeerBus {
         Object.assign(this, { pollMs, fallbackPollMs, heartbeatMs, staleMs, now });
         this.state = null;
         this.me = null;
-        this.sources = new Map();
-        this.fetchers = new Map();
+        // The joined channel's issue, once reached: { key, ref, entry, issue }. entry is this.state.channel.
+        this.source = null;
+        this.fetcher = { chain: Promise.resolve(), queued: null };
         this.messageIndex = new Map();
         this.receipts = new Map();
+        // Channels from older saved state to leave on connect.
+        this.retired = [];
         this.alive = null;
         this.timers = [];
         this.retryMs = 30_000;
@@ -95,11 +115,13 @@ export class PeerBus {
     async start() {
         const saved = this.store.load();
         if (!saved) return false;
-        if (saved.version !== STATE_VERSION || !saved.name) {
+        const migrated = migrate(saved);
+        if (!migrated) {
             this.store.clear();
             return false;
         }
-        this.state = { trusted: [], cursors: {}, ...saved, channels: Array.isArray(saved.channels) ? saved.channels.filter(isChannelEntry) : [] };
+        this.state = migrated.state;
+        this.retired = migrated.retired;
         await this.connectWithRetry();
         return true;
     }
@@ -124,22 +146,25 @@ export class PeerBus {
     onAliveLiveChange(live) {
         if (this.stopped || !this.me) return;
         this.log(live ? "Alive push connected" : "Alive push disconnected; polling until it reconnects");
-        if (live) this.fetchAll();
+        if (live) this.fetch();
         this.schedulePoll();
     }
 
     // --- tools -----------------------------------------------------------------------------
 
-    // Sets (or changes) this session's name. Renaming replaces its heartbeat comments in every channel.
+    // Sets (or changes) this session's name. Renaming replaces its heartbeat comment in its channel.
     async join({ name }) {
         validateSessionName(name);
         const login = await this.github.login();
         if (this.state && this.state.name !== name) {
-            for (const entry of this.state.channels) await this.checkNameFree(entry, login, name);
-            for (const entry of this.state.channels) await this.deleteStatus(entry);
+            const entry = this.state.channel;
+            if (entry) {
+                await this.checkNameFree(entry, login, name);
+                await this.deleteStatus(entry);
+            }
             this.state.name = name;
         }
-        this.state ??= { version: STATE_VERSION, name, trusted: [], cursors: {}, channels: [] };
+        this.state ??= { version: STATE_VERSION, name, trusted: [], channel: null };
         this.save();
         await this.connect();
         return { login, address: this.address };
@@ -150,34 +175,46 @@ export class PeerBus {
         const name = this.address ?? this.state.name;
         this.clearTimers();
         this.alive?.stop();
-        if (this.me) for (const entry of this.state.channels) await this.postExit(entry);
+        const entry = this.state.channel;
+        if (entry && this.me) await this.postExit(entry);
         this.me = null;
-        for (const entry of this.state.channels) await this.deleteStatus(entry);
+        if (entry) await this.deleteStatus(entry);
         this.store.clear();
         this.state = null;
-        this.sources.clear();
+        this.source = null;
         return name;
     }
 
+    // Joins a channel. A session is in one channel at a time, so joining another leaves the current one
+    // (posting an exit message there), but only once the new channel has been checked and muted.
     async joinChannel(channel) {
         this.requireJoined();
         const issue = await this.resolveChannel(channel);
-        const key = issueKey(issue);
-        const existing = this.state.channels.find((c) => issueKey(c) === key);
-        if (existing) return { ...issue, label: describeChannel(existing), already: true };
+        const current = this.state.channel;
+        if (current && issueKey(current) === issueKey(issue)) return { ...issue, label: describeChannel(current), already: true, left: null };
         if (issue.state === "closed") throw new Error(`${describeChannel(issue)} is closed. Reopen the issue to use it as a channel.`);
         await this.mute(issue.node_id, { required: true });
         await this.checkNameFree(issue, this.me.login, this.me.session);
-        const entry = { repo: issue.repo, number: issue.number, title: issue.title, nodeId: issue.node_id, statusCommentId: null, heartReactionId: null };
-        await this.addSource(issue, entry);
-        this.state.channels.push(entry);
+        const entry = {
+            repo: issue.repo,
+            number: issue.number,
+            title: issue.title,
+            nodeId: issue.node_id,
+            statusCommentId: null,
+            heartReactionId: null,
+            cursor: await this.latestCursor(issue),
+        };
+        const left = current ? describeChannel(current) : null;
+        if (current) await this.dropChannel(current, { announce: true });
+        this.state.channel = entry;
+        this.addSource(issue, entry);
         this.save();
         await this.ensureStatus(entry);
         this.alive?.setIssues(this.sourceRefs());
-        return { ...issue, label: describeChannel(entry), already: false };
+        return { ...issue, label: describeChannel(entry), already: false, left };
     }
 
-    // Creates a new issue to serve as a channel and joins it.
+    // Creates a new issue to serve as a channel and joins it, leaving the current channel.
     async createChannel({ title, repo, about }) {
         this.requireJoined();
         validateRepo(repo);
@@ -199,25 +236,25 @@ export class PeerBus {
         return this.joinChannel(created.html_url);
     }
 
-    async leaveChannel(channel) {
+    // Leaves this session's channel; returns its label, or null if the session wasn't in one.
+    async leaveChannel() {
         this.requireJoined();
-        const key = issueKey(parseChannel(channel));
-        const entry = this.state.channels.find((c) => issueKey(c) === key);
+        const entry = this.state.channel;
         if (!entry) return null;
         await this.dropChannel(entry, { announce: true });
         return describeChannel(entry);
     }
 
     // Stops listening in a channel: optionally posts an exit_channel message, then deletes the heartbeat comment.
+    // Only clears the session's channel if it is still `entry`, since a switch or leave may have finished meanwhile.
     async dropChannel(entry, { announce }) {
-        const key = issueKey(entry);
         if (announce) await this.postExit(entry);
         await this.deleteStatus(entry);
-        this.state.channels = this.state.channels.filter((c) => issueKey(c) !== key);
-        this.sources.delete(key);
-        this.messageIndex.delete(key);
-        this.receipts.delete(key);
-        delete this.state.cursors[key];
+        if (this.state?.channel !== entry) return;
+        this.state.channel = null;
+        this.source = null;
+        this.messageIndex.clear();
+        this.receipts.clear();
         this.save();
         this.alive?.setIssues(this.sourceRefs());
     }
@@ -235,28 +272,25 @@ export class PeerBus {
         }
     }
 
-    // The last `limit` messages in a channel (joined or not), for catching up on context.
-    async history({ channel, limit = 20 }) {
-        this.requireJoined();
+    // The last `limit` messages in this session's channel, for catching up on context.
+    async history({ limit = 20 } = {}) {
+        const source = this.requireChannel();
         const count = Math.min(Math.max(Math.trunc(Number(limit)) || 20, 1), 100);
-        const issue = await this.resolveChannel(channel);
-        const key = issueKey(issue);
         const entries = [];
-        const comments = (await this.github.listComments({ repo: issue.repo, number: issue.number })).sort((a, b) => a.id - b.id);
+        const comments = (await this.github.listComments(source.ref)).sort((a, b) => a.id - b.id);
         for (const comment of comments) {
             const parsed = parseComment(comment);
             if (parsed.type === "heartbeat") continue;
-            if (parsed.type === "message") this.rememberMessage(key, parsed.messageId, parsed.url);
+            if (parsed.type === "message") this.rememberMessage(parsed.messageId, parsed.url);
             if (parsed.type !== "exit" && !parsed.body) continue;
             entries.push(parsed);
         }
-        return formatHistory(entries.slice(-count), { channel: issue, total: entries.length, isTrusted: (m) => this.isTrusted(m.author) });
+        return formatHistory(entries.slice(-count), { channel: source.entry, total: entries.length, isTrusted: (m) => this.isTrusted(m.author) });
     }
 
-    // replyTo: a message ID (m-…) or a comment permalink.
-    async send({ channel, to, message, kind = "task", replyTo }) {
-        this.requireJoined();
-        if (!channel) throw new Error("Messages go through channels. Pass the channel issue's URL (join it first with peer_channel_join).");
+    // Posts a message in this session's channel. replyTo: a message ID (m-…) or a comment permalink.
+    async send({ to, message, kind = "task", replyTo }) {
+        const source = this.requireChannel();
         const body = String(message ?? "").trim();
         if (!body) throw new Error("Message is empty.");
         if (kind !== "task" && kind !== "notify") throw new Error(`Unknown kind "${kind}". Use "task" or "notify".`);
@@ -267,8 +301,6 @@ export class PeerBus {
                 throw new Error("Cannot send a message to this session itself.");
             }
         }
-        const source = this.sources.get(issueKey(parseChannel(channel)));
-        if (!source) throw new Error("This session isn't in that channel. Join it with peer_channel_join first.");
         await this.requireMuteScope();
         const re = replyTo ? await this.resolveReply(source, replyTo) : null;
         const id = newMessageId();
@@ -280,26 +312,23 @@ export class PeerBus {
             );
         }
         const comment = await this.github.createComment(source.ref, text);
-        this.rememberMessage(source.key, id, comment.html_url);
-        this.trackReceipt(source.key, { commentId: comment.id, messageId: id, repo: source.ref.repo, waiting: acknowledgers(addresses) });
+        this.rememberMessage(id, comment.html_url);
+        this.trackReceipt({ commentId: comment.id, messageId: id, repo: source.ref.repo, waiting: acknowledgers(addresses) });
         await this.mute(source.issue.node_id);
         const notes = await this.recipientNotes(source, addresses).catch(() => []);
         return { id, url: comment.html_url, notes };
     }
 
-    // Online sessions in this session's channels (or in one given channel).
-    async list({ channel } = {}) {
+    // Online sessions in this session's channel, or null if it isn't in one.
+    async list() {
         this.requireJoined();
-        const targets = channel ? [await this.resolveChannel(channel)] : this.state.channels;
-        const result = [];
-        for (const target of targets) {
-            const sessions = (await this.statuses(target))
-                .filter((s) => s.fresh)
-                .map((s) => ({ address: `${s.author}/${s.session}`, self: s.commentId === this.entryFor(target)?.statusCommentId }))
-                .sort((a, b) => a.address.localeCompare(b.address));
-            result.push({ label: describeChannel(target), url: issueUrl(target), joined: Boolean(this.entryFor(target)), sessions });
-        }
-        return result;
+        const entry = this.state.channel;
+        if (!entry) return null;
+        const sessions = (await this.statuses(entry))
+            .filter((s) => s.fresh)
+            .map((s) => ({ address: `${s.author}/${s.session}`, self: s.commentId === entry.statusCommentId }))
+            .sort((a, b) => a.address.localeCompare(b.address));
+        return { label: describeChannel(entry), url: issueUrl(entry), sessions };
     }
 
     trust(login, trusted) {
@@ -316,7 +345,7 @@ export class PeerBus {
         if (!this.me) return null;
         return {
             address: this.address,
-            channels: this.state.channels.map(describeChannel),
+            channel: this.state.channel ? describeChannel(this.state.channel) : null,
             trusted: [...this.state.trusted],
             push: this.alive?.live ? "live" : "polling",
         };
@@ -324,16 +353,9 @@ export class PeerBus {
 
     // --- channels and heartbeat comments -------------------------------------------------------
 
-    entryFor(ref) {
-        const key = issueKey(ref);
-        return this.state?.channels.find((c) => issueKey(c) === key) ?? null;
-    }
-
     // Returns { repo, number, title, html_url, node_id, state }.
     async resolveChannel(channel) {
         const parsed = parseChannel(channel);
-        const joined = this.sources.get(issueKey(parsed));
-        if (joined) return joined.issue;
         let issue;
         try {
             issue = await this.github.getIssue(parsed);
@@ -371,7 +393,8 @@ export class PeerBus {
 
     // Rejects a name another live session uses in this channel, and deletes this login's stale heartbeat comments for it.
     async checkNameFree(ref, login, name) {
-        const mine = this.entryFor(ref)?.statusCommentId;
+        const current = this.state?.channel;
+        const mine = current && issueKey(current) === issueKey(ref) ? current.statusCommentId : null;
         for (const status of await this.statuses(ref)) {
             if (!sameLogin(status.author, login) || !sameSession(status.session, name) || status.commentId === mine) continue;
             if (status.fresh) {
@@ -427,10 +450,10 @@ export class PeerBus {
         this.save();
     }
 
-    async heartbeatAll() {
-        for (const entry of this.state?.channels ?? []) {
-            await this.heartbeat(entry).catch((e) => this.log(`heartbeat in ${describeChannel(entry)} failed: ${e.message}`, "warning"));
-        }
+    async refreshHeartbeat() {
+        const entry = this.state?.channel;
+        if (!entry) return;
+        await this.heartbeat(entry).catch((e) => this.log(`heartbeat in ${describeChannel(entry)} failed: ${e.message}`, "warning"));
     }
 
     // --- notifications ---------------------------------------------------------------------
@@ -478,18 +501,19 @@ export class PeerBus {
 
     // --- replies ---------------------------------------------------------------------------
 
-    rememberMessage(key, messageId, url) {
+    rememberMessage(messageId, url) {
         if (!messageId) return;
-        const index = this.messageIndex.get(key) ?? new Map();
-        index.set(messageId, url);
-        if (index.size > MAX_INDEXED_MESSAGES) index.delete(index.keys().next().value);
-        this.messageIndex.set(key, index);
+        this.messageIndex.set(messageId, url);
+        if (this.messageIndex.size > MAX_INDEXED_MESSAGES) this.messageIndex.delete(this.messageIndex.keys().next().value);
     }
 
     async resolveReply(source, value) {
         const text = String(value).trim();
         const permalink = COMMENT_URL.exec(text);
         if (permalink) {
+            if (issueKey({ repo: permalink[1], number: Number(permalink[2]) }) !== source.key) {
+                throw new Error(`${text} is in another channel. This session is in ${describeChannel(source.entry)} and can only reply to messages there.`);
+            }
             let comment;
             try {
                 comment = await this.github.getComment(permalink[1], Number(permalink[3]));
@@ -501,23 +525,23 @@ export class PeerBus {
             return { id: parsed.messageId, url: comment.html_url };
         }
         if (MESSAGE_ID.test(text)) {
-            const known = this.messageIndex.get(source.key)?.get(text);
+            const known = this.messageIndex.get(text);
             if (known) return { id: text, url: known };
             for (const comment of await this.github.listComments(source.ref)) {
                 const parsed = parseComment(comment);
-                if (parsed.type === "message") this.rememberMessage(source.key, parsed.messageId, parsed.url);
+                if (parsed.type === "message") this.rememberMessage(parsed.messageId, parsed.url);
                 if (parsed.messageId === text) return { id: text, url: parsed.url };
             }
-            throw new Error(`Can't find message ${text} in ${describeChannel(source.channel)}.`);
+            throw new Error(`Can't find message ${text} in ${describeChannel(source.entry)}.`);
         }
         throw new Error(`reply_to must be a message ID (m-…) or a comment permalink, not "${value}".`);
     }
 
     // Checks that a message's `re` header points at a comment carrying that message ID.
-    async verifyReply(message, key) {
+    async verifyReply(message) {
         const { re } = message;
         if (!re) return;
-        const known = re.id ? this.messageIndex.get(key)?.get(re.id) : null;
+        const known = re.id ? this.messageIndex.get(re.id) : null;
         if (known && COMMENT_URL.exec(known)?.[3] === String(re.commentId)) return;
         try {
             const target = parseComment(await this.github.getComment(re.repo, re.commentId));
@@ -537,44 +561,40 @@ export class PeerBus {
         const login = await this.github.login();
         this.me = { login, session: this.state.name };
         if (!this.hasMuteScope()) this.log(MUTE_HELP, "warning");
-        this.sources.clear();
-        for (const entry of [...this.state.channels]) {
-            try {
-                const issue = await this.resolveChannel(issueUrl(entry));
-                Object.assign(entry, { title: issue.title, nodeId: issue.node_id });
-                if (issue.state === "closed") {
-                    await this.dropChannel(entry, { announce: false });
-                    this.notify(`📪 ${describeChannel(entry)} was closed, so this session left it.`);
-                    continue;
-                }
-                await this.addSource(issue, entry);
-                await this.ensureStatus(entry);
-            } catch (error) {
-                this.log(`skipping channel ${describeChannel(entry)}: ${error.message}`, "warning");
-            }
+        for (const entry of this.retired.splice(0)) {
+            await this.postExit(entry);
+            await this.deleteStatus(entry);
+            this.notify(`peer-bus: a session is now in one channel at a time, so this session left ${describeChannel(entry)}.`);
+        }
+        this.source = null;
+        const entry = this.state.channel;
+        if (entry) {
+            await this.attachChannel(entry).catch((error) =>
+                this.log(`can't reach channel ${describeChannel(entry)}: ${error.message}; retrying with each fetch`, "warning")
+            );
         }
         this.save();
 
         if (!this.alive) {
             this.alive = this.createAlive({
                 github: this.github,
-                onSignal: (key) => this.fetchSource(key),
+                onSignal: () => this.fetch(),
                 onLiveChange: (live) => this.onAliveLiveChange(live),
                 log: (text) => this.log(text),
             });
         }
         this.alive.setIssues(this.sourceRefs());
         this.alive.start();
-        this.addTimer(setInterval(() => this.heartbeatAll(), this.heartbeatMs));
+        this.addTimer(setInterval(() => this.refreshHeartbeat(), this.heartbeatMs));
         this.schedulePoll();
-        await this.fetchAll();
+        await this.fetch();
     }
 
     schedulePoll() {
         clearTimeout(this.pollTimer);
         if (!this.me || this.stopped) return;
         this.pollTimer = setTimeout(async () => {
-            await this.fetchAll();
+            await this.fetch();
             this.schedulePoll();
         }, this.alive?.live ? this.pollMs : this.fallbackPollMs);
         this.pollTimer.unref?.();
@@ -602,43 +622,70 @@ export class PeerBus {
         if (!this.me) throw new Error("This session hasn't joined the peer bus. Call peer_join with a session name first.");
     }
 
+    // Returns the joined channel's source, or throws if the session isn't in one it can reach.
+    requireChannel() {
+        this.requireJoined();
+        const entry = this.state.channel;
+        if (!entry) throw new Error(NO_CHANNEL);
+        if (!this.source) throw new Error(`Can't reach this session's channel, ${describeChannel(entry)}, right now. Try again later.`);
+        return this.source;
+    }
+
     // --- receiving -------------------------------------------------------------------------
 
     sourceRefs() {
-        return [...this.sources.values()].map((source) => source.ref);
+        return this.source ? [this.source.ref] : [];
     }
 
-    async addSource(issue, channel) {
+    async latestCursor(ref) {
+        const latest = await this.github.latestComment({ repo: ref.repo, number: ref.number });
+        return latest ? { id: latest.id, createdAt: latest.created_at } : { id: 0, createdAt: null };
+    }
+
+    addSource(issue, entry) {
         const ref = { repo: issue.repo, number: issue.number };
-        const key = issueKey(ref);
-        this.sources.set(key, { key, ref, channel, issue });
-        if (!this.state.cursors[key]) {
-            const latest = await this.github.latestComment(ref);
-            this.state.cursors[key] = latest ? { id: latest.id, createdAt: latest.created_at } : { id: 0, createdAt: null };
+        this.source = { key: issueKey(ref), ref, entry, issue };
+    }
+
+    // Starts listening in the saved channel after a restart, or retries after a failed one: refreshes the issue,
+    // leaves it if it was closed, and otherwise makes sure the heartbeat comment exists. Returns whether it's listening.
+    async attachChannel(entry) {
+        const issue = await this.resolveChannel(issueUrl(entry));
+        if (this.state?.channel !== entry) return false;
+        Object.assign(entry, { title: issue.title, nodeId: issue.node_id });
+        if (issue.state === "closed") {
+            await this.dropChannel(entry, { announce: false });
+            this.notify(`📪 ${describeChannel(entry)} was closed, so this session left it.`);
+            return false;
         }
+        entry.cursor ??= await this.latestCursor(entry);
+        await this.ensureStatus(entry);
+        if (this.state?.channel !== entry) return false;
+        this.addSource(issue, entry);
+        this.save();
+        this.alive?.setIssues(this.sourceRefs());
+        return true;
     }
 
-    fetchAll() {
-        return Promise.all([...this.sources.keys()].map((key) => this.fetchSource(key)));
-    }
-
-    // Serializes fetches per issue and coalesces signals that arrive while one is queued.
-    fetchSource(key) {
-        const entry = this.fetchers.get(key) ?? { chain: Promise.resolve(), queued: null };
-        this.fetchers.set(key, entry);
-        if (entry.queued) return entry.queued;
-        const run = entry.chain.then(() => {
-            entry.queued = null;
-            return this.fetchSourceNow(key);
+    // Serializes fetches and coalesces signals that arrive while one is queued.
+    fetch() {
+        const fetcher = this.fetcher;
+        if (fetcher.queued) return fetcher.queued;
+        const run = fetcher.chain.then(() => {
+            fetcher.queued = null;
+            return this.fetchNow();
         });
-        entry.queued = run.catch((error) => this.log(`fetching ${key} failed: ${error.message}`, "warning"));
-        entry.chain = entry.queued;
-        return entry.queued;
+        fetcher.queued = run.catch((error) => this.log(`fetching the channel failed: ${error.message}`, "warning"));
+        fetcher.chain = fetcher.queued;
+        return fetcher.queued;
     }
 
-    async fetchSourceNow(key) {
-        const source = this.sources.get(key);
-        if (!source || !this.me) return;
+    async fetchNow() {
+        if (!this.me) return;
+        const entry = this.state?.channel;
+        if (entry && !this.source && !(await this.attachChannel(entry))) return;
+        const source = this.source;
+        if (!source) return;
         if (await this.leaveIfClosed(source)) return;
         await this.fetchNewComments(source);
         await this.checkReceipts(source);
@@ -646,20 +693,21 @@ export class PeerBus {
 
     async leaveIfClosed(source) {
         const issue = await this.github.getIssue(source.ref, { conditional: true });
-        if (issue.state !== "closed" || !this.sources.has(source.key)) return false;
-        await this.dropChannel(source.channel, { announce: false });
-        this.notify(`📪 ${describeChannel(source.channel)} was closed, so this session left it.`);
+        if (issue.state !== "closed" || this.source !== source) return false;
+        await this.dropChannel(source.entry, { announce: false });
+        this.notify(`📪 ${describeChannel(source.entry)} was closed, so this session left it.`);
         return true;
     }
 
     async fetchNewComments(source) {
-        const { key } = source;
-        const cursor = this.state.cursors[key] ?? { id: 0, createdAt: null };
+        const { entry } = source;
+        const cursor = entry.cursor ?? { id: 0, createdAt: null };
         const comments = await this.github.listComments(source.ref, cursor.createdAt);
         const fresh = comments.filter((c) => c.id > cursor.id).sort((a, b) => a.id - b.id);
-        if (fresh.length === 0 || !this.sources.has(key)) return;
+        // The session may have switched channels while the request was in flight.
+        if (fresh.length === 0 || this.source !== source) return;
         const last = fresh.at(-1);
-        this.state.cursors[key] = { id: last.id, createdAt: last.created_at };
+        entry.cursor = { id: last.id, createdAt: last.created_at };
         this.save();
 
         const incoming = [];
@@ -668,14 +716,15 @@ export class PeerBus {
             if (message.type === "heartbeat") continue;
             if (message.type === "exit") {
                 const self = sameLogin(message.author, this.me.login) && sameSession(message.session, this.me.session);
-                if (!self) this.notify(`👋 ${message.author}/${message.session} left ${describeChannel(source.channel)}.`);
+                if (!self) this.notify(`👋 ${message.author}/${message.session} left ${describeChannel(entry)}.`);
                 continue;
             }
-            this.rememberMessage(key, message.messageId, message.url);
+            this.rememberMessage(message.messageId, message.url);
             if (!message.body || !isAddressedTo(message, this.me)) continue;
-            incoming.push({ ...message, channel: source.channel });
+            incoming.push({ ...message, channel: entry });
         }
-        for (const message of incoming) await this.verifyReply(message, key);
+        for (const message of incoming) await this.verifyReply(message);
+        if (this.source !== source) return;
         const shown = this.dispatch(incoming);
         for (const message of shown) {
             if (!shouldAcknowledge(message, this.me)) continue;
@@ -686,17 +735,14 @@ export class PeerBus {
     }
 
     // Remembers a sent message whose recipients will mark it read with 👀, so the sender can be told.
-    trackReceipt(key, receipt) {
+    trackReceipt(receipt) {
         if (receipt.waiting.size === 0) return;
-        const pending = this.receipts.get(key) ?? new Map();
-        pending.set(receipt.commentId, { ...receipt, sentAt: this.now() });
-        if (pending.size > MAX_PENDING_RECEIPTS) pending.delete(pending.keys().next().value);
-        this.receipts.set(key, pending);
+        this.receipts.set(receipt.commentId, { ...receipt, sentAt: this.now() });
+        if (this.receipts.size > MAX_PENDING_RECEIPTS) this.receipts.delete(this.receipts.keys().next().value);
     }
 
     async checkReceipts(source) {
-        const pending = this.receipts.get(source.key);
-        if (!pending) return;
+        const pending = this.receipts;
         for (const [commentId, receipt] of pending) {
             if (this.now() - receipt.sentAt > RECEIPT_TTL_MS) {
                 pending.delete(commentId);
@@ -714,7 +760,7 @@ export class PeerBus {
                 const address = login && receipt.waiting.get(login);
                 if (!address) continue;
                 receipt.waiting.delete(login);
-                this.notify(`👀 ${address} read ${receipt.messageId} in ${describeChannel(source.channel)}.`);
+                this.notify(`👀 ${address} read ${receipt.messageId} in ${describeChannel(source.entry)}.`);
             }
             if (receipt.waiting.size === 0) pending.delete(commentId);
         }

@@ -56,6 +56,7 @@ const bus = new PeerBus({
 });
 
 const CHANNEL_DESCRIPTION = "Channel issue URL (https://github.com/owner/repo/issues/123) or owner/repo#123.";
+const leftNote = (result) => (result.left ? ` Left ${result.left}.` : "");
 
 const SCOPE_OFFER =
     "peer-bus needs your GitHub CLI login to have the notifications scope, so it can mute channel issues and bus " +
@@ -146,8 +147,8 @@ const tools = [
     {
         name: "peer_join",
         description:
-            "Join the peer bus as <your GitHub login>/<name>. Required before joining channels. The session rejoins automatically " +
-            "after restarts. Joining again with a different name renames this session in all its channels.",
+            "Join the peer bus as <your GitHub login>/<name>. Required before joining a channel. The session rejoins automatically " +
+            "after restarts. Joining again with a different name renames this session in its channel.",
         parameters: {
             type: "object",
             properties: { name: { type: "string", description: "Session name, e.g. windows-tester", pattern: SESSION_NAME.source } },
@@ -160,13 +161,13 @@ const tools = [
             const status = bus.status();
             return (
                 `Joined the peer bus as ${address}. Push: ${status.push}. ` +
-                `Channels: ${status.channels.join(", ") || "none yet (use peer_channel_join or peer_channel_create)"}.`
+                `Channel: ${status.channel ?? "none yet (use peer_channel_join or peer_channel_create)"}.`
             );
         },
     },
     {
         name: "peer_leave",
-        description: "Leave the peer bus: post an exit message in every channel, leave them, and stop rejoining automatically.",
+        description: "Leave the peer bus: post an exit message in this session's channel, leave it, and stop rejoining automatically.",
         parameters: { type: "object", properties: {} },
         skipPermission: true,
         handler: async () => {
@@ -178,22 +179,22 @@ const tools = [
         name: "peer_channel_join",
         description:
             "Join a peer-bus channel. A channel is a GitHub issue; this posts a heartbeat comment there and mutes the issue so bus " +
-            "traffic doesn't send you GitHub notifications. Messages in the channel addressed to this session, its owner, or * arrive here.",
+            "traffic doesn't send you GitHub notifications. Messages in the channel addressed to this session, its owner, or * arrive here. " +
+            "A session is in one channel at a time: joining another leaves the current one, posting an exit message there.",
         parameters: { type: "object", properties: { channel: { type: "string", description: CHANNEL_DESCRIPTION } }, required: ["channel"] },
         skipPermission: true,
         handler: async ({ channel }) => {
             const result = await bus.joinChannel(channel);
             if (result.already) return `Already in ${result.label}.`;
-            const closed = result.state === "closed" ? " Note: the issue is closed." : "";
-            return `Joined ${result.label}.${closed}`;
+            return `Joined ${result.label}.${leftNote(result)}`;
         },
     },
     {
         name: "peer_channel_create",
         description:
-            "Create a new GitHub issue to use as a peer-bus channel, and join it. Returns the URL to share; other sessions join with " +
-            "peer_channel_join. If the user doesn't say which repository to create it in, use the current repository. " +
-            "Pass `about` to link the related issue or pull request.",
+            "Create a new GitHub issue to use as a peer-bus channel, and join it, leaving this session's current channel if it has one. " +
+            "Returns the URL to share; other sessions join with peer_channel_join. If the user doesn't say which repository to create " +
+            "it in, use the current repository. Pass `about` to link the related issue or pull request.",
         parameters: {
             type: "object",
             properties: {
@@ -206,34 +207,35 @@ const tools = [
         skipPermission: true,
         handler: async ({ title, repo, about }) => {
             const result = await bus.createChannel({ title, repo, about });
-            return `Created and joined ${result.label}. Share this URL so other sessions can join: ${result.html_url}`;
+            return `Created and joined ${result.label}.${leftNote(result)} Share this URL so other sessions can join: ${result.html_url}`;
         },
     },
     {
         name: "peer_channel_leave",
-        description: "Leave a peer-bus channel: posts an exit message there and deletes this session's heartbeat comment.",
-        parameters: { type: "object", properties: { channel: { type: "string", description: CHANNEL_DESCRIPTION } }, required: ["channel"] },
+        description: "Leave this session's peer-bus channel: posts an exit message there and deletes this session's heartbeat comment.",
+        parameters: { type: "object", properties: {} },
         skipPermission: true,
-        handler: async ({ channel }) => {
-            const left = await bus.leaveChannel(channel);
-            return left ? `Left ${left}.` : `Not in ${channel}.`;
+        handler: async () => {
+            const left = await bus.leaveChannel();
+            return left ? `Left ${left}.` : "This session isn't in a channel.";
         },
     },
     {
         name: "peer_list",
-        description: "Show this session's peer-bus status and the sessions listening in its channels (or in one given channel).",
-        parameters: { type: "object", properties: { channel: { type: "string", description: CHANNEL_DESCRIPTION } } },
+        description: "Show this session's peer-bus status and the sessions listening in its channel.",
+        parameters: { type: "object", properties: {} },
         skipPermission: true,
         defer: "never",
-        handler: async ({ channel } = {}) => {
+        handler: async () => {
             const status = bus.status();
             if (!status) return "This session hasn't joined the peer bus. Call peer_join with a session name.";
-            const channels = await bus.list({ channel });
+            const channel = await bus.list();
             const lines = [`This session: ${status.address} · push ${status.push} · trusted: ${status.trusted.join(", ") || "only yourself"}`];
-            if (channels.length === 0) lines.push("Not in any channels.");
-            for (const c of channels) {
-                lines.push(`${c.label}${c.joined ? "" : " (not joined)"}:`);
-                lines.push(...(c.sessions.length ? c.sessions.map((s) => `- ${s.address}${s.self ? " (this session)" : ""}`) : ["- no one listening"]));
+            if (!channel) {
+                lines.push("Not in a channel.");
+            } else {
+                lines.push(`${channel.label}:`);
+                lines.push(...(channel.sessions.length ? channel.sessions.map((s) => `- ${s.address}${s.self ? " (this session)" : ""}`) : ["- no one listening"]));
             }
             return lines.join("\n");
         },
@@ -241,40 +243,35 @@ const tools = [
     {
         name: "peer_history",
         description:
-            "Read recent messages in a peer-bus channel, oldest first, to catch up on context (for example after joining late or " +
-            "after /clear). Works for any channel issue you can access. Messages from untrusted senders are marked trusted=\"false\".",
+            "Read recent messages in this session's peer-bus channel, oldest first, to catch up on context (for example after joining " +
+            "late or after /clear). Messages from untrusted senders are marked trusted=\"false\".",
         parameters: {
             type: "object",
-            properties: {
-                channel: { type: "string", description: CHANNEL_DESCRIPTION },
-                limit: { type: "number", description: "How many recent messages to return (1-100, default 20)." },
-            },
-            required: ["channel"],
+            properties: { limit: { type: "number", description: "How many recent messages to return (1-100, default 20)." } },
         },
         skipPermission: true,
-        handler: async ({ channel, limit }) => bus.history({ channel, limit }),
+        handler: async ({ limit } = {}) => bus.history({ limit }),
     },
     {
         name: "peer_send",
         description:
-            "Post a message in a peer-bus channel this session has joined. Addresses: 'login/session' (one session), 'login' (all of " +
+            "Post a message in this session's peer-bus channel. Addresses: 'login/session' (one session), 'login' (all of " +
             "that person's sessions in the channel), or '*' (everyone in the channel). kind 'task' asks the recipients' agents to act " +
             "(if they trust you); 'notify' only informs the people. To reply to a message, pass its id or comment URL as reply_to.",
         parameters: {
             type: "object",
             properties: {
-                channel: { type: "string", description: CHANNEL_DESCRIPTION },
                 to: { type: "string", description: "Recipient address; separate multiple addresses with commas. Never use @." },
                 message: { type: "string", description: "Self-contained message text." },
                 kind: { type: "string", enum: ["task", "notify"], description: "Default task." },
                 reply_to: { type: "string", description: "The message being replied to: its id (m-…) or its comment URL." },
             },
-            required: ["channel", "to", "message"],
+            required: ["to", "message"],
         },
         skipPermission: true,
         defer: "never",
-        handler: async ({ channel, to, message, kind, reply_to: replyTo }) => {
-            const { id, url, notes } = await bus.send({ channel, to, message, kind, replyTo });
+        handler: async ({ to, message, kind, reply_to: replyTo }) => {
+            const { id, url, notes } = await bus.send({ to, message, kind, replyTo });
             return [`Sent ${id}: ${url}`, ...notes].join("\n");
         },
     },

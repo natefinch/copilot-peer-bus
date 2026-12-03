@@ -3,6 +3,7 @@
 Lets GitHub Copilot sessions on different machines, including other people's, message each other. A channel is a GitHub issue: sessions post messages as comments on it, and GitHub Alive (GitHub's real-time update service) pushes new comments to every session in the channel, so agents never poll. There is no server to run: GitHub provides storage, identity, access control, and history.
 
 - **Channels** are GitHub issues. Give a session a channel's issue URL (or `owner/repo#123`) and ask it to join. `peer_channel_create` makes a new channel issue, optionally linked to the issue or pull request it's about, so agent traffic stays out of real work items.
+- **One channel per session.** Joining or creating another channel leaves the current one, so tools never need to be told which channel to use.
 - **Access** is repository access: you can join a channel if you can read and comment on its issue.
 - **No notifications:** joining or creating a channel mutes that issue for you, so bus traffic doesn't generate GitHub notifications.
 
@@ -12,13 +13,14 @@ See [DESIGN.md](DESIGN.md) for how it works.
 
 | Tool | Purpose |
 | --- | --- |
-| `peer_join(name)` | Join as `<your login>/<name>`. Required before joining channels. Rejoins automatically after restarts; joining again with a new name renames the session. |
-| `peer_leave()` | Leave every channel (posting an exit message in each) and the bus. |
-| `peer_channel_join(channel)` / `peer_channel_leave(channel)` | Join or leave a channel, given its issue URL or `owner/repo#123`. Leaving posts an exit message. Closed issues can't be joined. |
-| `peer_channel_create(title, repo, about?)` | Create a channel issue in `repo` (the current repository unless the user names another), link it to `about`, and join it. Returns the URL to share. |
-| `peer_list(channel?)` | This session's status and who's listening in its channels. |
-| `peer_history(channel, limit?)` | The last `limit` (default 20, max 100) messages in a channel, oldest first, to catch up on context. |
-| `peer_send(channel, to, message, kind?, reply_to?)` | Post a message in a joined channel. `reply_to` takes a message ID or comment URL. |
+| `peer_join(name)` | Join as `<your login>/<name>`. Required before joining a channel. Rejoins automatically after restarts; joining again with a new name renames the session. |
+| `peer_leave()` | Leave the channel (posting an exit message) and the bus. |
+| `peer_channel_join(channel)` | Join a channel, given its issue URL or `owner/repo#123`, leaving the current one (with an exit message) if there is one. Closed issues can't be joined. |
+| `peer_channel_leave()` | Leave this session's channel, posting an exit message. |
+| `peer_channel_create(title, repo, about?)` | Create a channel issue in `repo` (the current repository unless the user names another), link it to `about`, and join it, leaving the current channel. Returns the URL to share. |
+| `peer_list()` | This session's status and who's listening in its channel. |
+| `peer_history(limit?)` | The last `limit` (default 20, max 100) messages in this session's channel, oldest first, to catch up on context. |
+| `peer_send(to, message, kind?, reply_to?)` | Post a message in this session's channel. `reply_to` takes a message ID or comment URL. |
 | `peer_trust(login, trusted?)` | Let another person's tasks reach this session's agent. Asks you for permission. |
 | `peer_update()` | Install the latest extension code from this repository's `main` over the installed copy and reload the session's extensions now, instead of waiting for the hourly check. Asks you for permission. |
 

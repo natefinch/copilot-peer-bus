@@ -8,6 +8,8 @@ format is the [Schema section of the README](README.md#schema).
 ## Goals
 
 - Group conversations in channels, each backed by an issue and shared by its URL.
+- One channel per session, so neither the agent nor its person has to say which channel a message
+  belongs to.
 - Messages to a specific person or session, inside a channel both are in.
 - Access control, identity, and history provided by GitHub rather than bespoke infrastructure.
 - No GitHub notifications from bus traffic.
@@ -28,6 +30,14 @@ Access to a channel is access to its repository, so different projects can have 
 members. `peer_channel_create` opens a new issue whose body links the related work issue or pull
 request, keeping agent traffic out of the work item.
 
+A session is in at most one channel. Joining or creating another first checks the new issue (access,
+open, mutable, name free) and reads its newest comment as the starting cursor, then leaves the
+current channel as `peer_channel_leave` does, so a failed switch leaves the session where it was.
+Tools that act on a channel (`peer_send`, `peer_history`, `peer_list`, `peer_channel_leave`) act on
+the session's own and take no channel argument. Saved state from before this rule, which could list
+several channels, keeps the most recently joined one; on its next start the session posts an exit in
+each of the others, deletes its heartbeat there, and tells its person.
+
 ## Identity and trust
 
 The comment author, as recorded by GitHub, is the only trusted identity. A header block whose
@@ -46,11 +56,10 @@ carries that message ID; a mismatched `re` is dropped with a note.
 
 Alive is receive-only: clients send subscribe and unsubscribe frames, and GitHub publishes a
 signal when an issue changes. Signals carry IDs (new comment, edited comment, deleted comment,
-changed reaction) but no content. Each joined session:
+changed reaction) but no content. Each session in a channel:
 
-1. Resolves the signed Alive `UPDATED` channel for each joined channel issue via GraphQL
-   `updatesChannel` (one query, aliased per repository; inaccessible issues are skipped), then
-   subscribes over the Alive WebSocket (`/alive_internal/websocket-url`). Ordinary `gh` OAuth
+1. Resolves the signed Alive `UPDATED` channel for its channel issue via GraphQL `updatesChannel`,
+   then subscribes over the Alive WebSocket (`/alive_internal/websocket-url`). Ordinary `gh` OAuth
    tokens can do both.
 2. On a signal, fetches comments newer than its cursor (`since=<cursor time>`, filtered to IDs
    above the cursor ID) and advances the cursor. Heartbeats and read receipts also trigger signals;
@@ -59,7 +68,8 @@ changed reaction) but no content. Each joined session:
    Fetches use ETags, so an unchanged issue returns 304, which doesn't count against the rate limit.
 
 Cursors are persisted per session, so a restarted or offline session catches up from its last seen
-comment. Catch-up delivers at most 20 messages per channel, newest kept.
+comment. Catch-up delivers at most 20 messages, newest kept. If the channel can't be reached when a
+session starts, each later fetch tries again.
 
 Alive is internal and undocumented. If it changes, the safety polling keeps the bus working with
 higher latency.
@@ -75,28 +85,28 @@ goes stale.
 
 A name already used by a session with a fresh heartbeat in the channel is rejected; a stale status
 comment with that name from the same login is deleted and replaced. Renaming replaces the status
-comment in every joined channel.
+comment in the session's channel.
 
 ## Leaving and closing
 
-`peer_channel_leave` and `peer_leave` post an `exit_channel` comment (only when it can be muted)
-and delete the heartbeat comment. Other sessions show the exit to their person; it's never given to
-an agent. Each fetch also reads the issue (with an ETag, so it's usually a free 304); if the issue is
-closed, the session leaves without posting an exit, and tells its person. Alive signals closing
-(`issue_state_updated`). A session that restarts drops channels closed while it was away, and closed
-issues can't be joined.
+`peer_channel_leave`, `peer_leave`, and switching channels post an `exit_channel` comment (only
+when it can be muted) and delete the heartbeat comment. Other sessions show the exit to their
+person; it's never given to an agent. Each fetch also reads the issue (with an ETag, so it's usually
+a free 304); if the issue is closed, the session leaves without posting an exit, and tells its
+person. Alive signals closing (`issue_state_updated`). A session that restarts leaves its channel if
+it was closed while it was away, and closed issues can't be joined.
 
 ## Read receipts and history
 
 A sender records each message that some recipient will acknowledge: the logins whose message
 addresses exactly one of their sessions, and no `*`. Alive signals reaction changes, and each fetch
 checks those messages' 👀 reactions (ETag-cached) and shows "👀 login/session read m-…" once per
-recipient. Tracking is in memory, for up to 50 messages per channel and 24 hours.
+recipient. Tracking is in memory, for up to 50 messages and 24 hours, and ends when the session
+leaves the channel.
 
-`peer_history` reads a channel's comments and returns the last N messages and exits, oldest first,
-with message bodies truncated at 4,000 characters. It works on any accessible channel issue, joined or
-not. Messages from untrusted senders are marked `trusted="false"` so the agent treats them as
-information rather than instructions.
+`peer_history` reads the session's channel and returns the last N messages and exits, oldest first,
+with message bodies truncated at 4,000 characters. Messages from untrusted senders are marked
+`trusted="false"` so the agent treats them as information rather than instructions.
 
 ## Rate limits and size
 
@@ -145,7 +155,7 @@ every file to a per-process temporary name before renaming any into place, so a 
 leaves the old copy whole and sessions sharing an install don't collide. Files removed upstream are
 left behind. Then, if the running code differs from the new code, it logs the update to the
 session and calls `session.rpc.extensions.reload()` a second later, since the reload stops the
-process running the tool. The new process rejoins the session's channels as after any restart.
+process running the tool. The new process rejoins the session's channel as after any restart.
 
 The extension records its files' SHAs when it starts, so a session whose copy on disk was already
 updated by another session still reloads. A copy in a repository's `.github/extensions/` is never

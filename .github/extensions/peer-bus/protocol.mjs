@@ -251,7 +251,7 @@ function messageBlock(m, extra = [], body = m.body) {
 export function formatPrompt(messages, me, { omitted = 0 } = {}) {
     const blocks = messages.map((m) => messageBlock(m));
     const first = messages[0];
-    const replyHint = `peer_send with channel="${issueUrl(first.channel)}", to="${senderAddress(first)}", and reply_to="${first.url}"`;
+    const replyHint = `peer_send with to="${senderAddress(first)}" and reply_to="${first.url}"`;
     return [
         ...(omitted > 0 ? [`(${omitted} older peer message(s) were skipped during catch-up; see the channel issue for history.)`] : []),
         ...blocks,

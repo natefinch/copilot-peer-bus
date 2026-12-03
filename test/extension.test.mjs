@@ -115,30 +115,35 @@ test("extension: join, create a channel, message by URL, reply, and rejoin after
     assert.match(list, /This session: natefinch\/mac · push polling/);
     assert.match(list, /- natefinch\/mac \(this session\)\n- natefinch\/win$/);
 
-    const sent = await mac.call("peer_send", { channel: url, to: "natefinch/win", message: "please run the test suite" });
+    const sent = await mac.call("peer_send", { to: "natefinch/win", message: "please run the test suite" });
     const [, id, commentUrl] = /^Sent (m-[a-z0-9]{8}): (\S+)$/.exec(sent);
     await waitFor(() => win.prompts().length === 1);
     assert.match(win.prompts()[0], new RegExp(`id="${id}" comment="${commentUrl}" from="natefinch/mac" to="natefinch/win"[\\s\\S]*please run the test suite`));
     await waitFor(() => fake.reactions.some((r) => r.content === "eyes"));
 
-    await win.call("peer_send", { channel: url, to: "natefinch/mac", message: "done, all green", reply_to: id });
+    await win.call("peer_send", { to: "natefinch/mac", message: "done, all green", reply_to: id });
     await waitFor(() => mac.prompts().length === 1);
     assert.match(mac.prompts()[0], new RegExp(`re="${id}"`));
 
     win.child.kill();
     await new Promise((resolve) => win.child.once("exit", resolve));
-    await mac.call("peer_send", { channel: url, to: "natefinch/win", message: "sent while you were away" });
+    await mac.call("peer_send", { to: "natefinch/win", message: "sent while you were away" });
     const winAgain = await launchExtension("session-win", "natefinch");
     await waitFor(() => winAgain.prompts().length === 1);
     assert.match(winAgain.prompts()[0], /sent while you were away/);
 
-    const history = await winAgain.call("peer_history", { channel: url, limit: 2 });
+    const history = await winAgain.call("peer_history", { limit: 2 });
     assert.match(history, /the last 2 of 3 messages, oldest first/);
     assert.match(history, /done, all green[\s\S]*sent while you were away/);
 
     assert.match(await winAgain.call("peer_leave"), /Left the peer bus \(was natefinch\/win\)/);
     await waitFor(() => mac.events.some((e) => e.type === "log" && /👋 natefinch\/win left/.test(e.message)));
     assert.doesNotMatch(await mac.call("peer_list"), /natefinch\/win/);
+
+    const switched = await mac.call("peer_channel_create", { title: "Linux smoke tests", repo: "acme/channels" });
+    assert.match(switched, /^Created and joined "Linux smoke tests" \(\S+\)\. Left "Windows smoke tests" \(\S+\)\. Share this URL/);
+    assert.match(await mac.call("peer_channel_leave"), /^Left "Linux smoke tests"/);
+    assert.match(await mac.call("peer_list"), /Not in a channel\.$/);
 });
 
 test("extension: offers to add the notifications scope, and never again once declined", async () => {

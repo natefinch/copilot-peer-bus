@@ -89,7 +89,7 @@ describe("joining", () => {
         assert.equal(status.body, "**from:** natefinch/mac\n**kind:** heartbeat");
         assert.equal(reactionsOn(status.id, "heart").length, 1);
         assert.ok(fake.mutes.some((m) => m.login === "natefinch" && m.id === channel.node_id && m.state === "IGNORED"));
-        assert.deepEqual(mac.bus.status().channels, [`"Release testing" (${channel.html_url})`]);
+        assert.equal(mac.bus.status().channel, `"Release testing" (${channel.html_url})`);
         assert.equal((await mac.bus.joinChannel(`acme/channels#${channel.number}`)).already, true);
         assert.equal(statusComments().length, 1);
     });
@@ -158,18 +158,98 @@ describe("joining", () => {
         assert.equal(statusComments().length, 1, "the stale status comment was deleted");
     });
 
-    test("renaming replaces status comments; leaving removes them", async () => {
+    test("renaming replaces the status comment; leaving removes it", async () => {
         const mac = await inChannel("natefinch", "mac");
-        const other = fake.addIssue("natefinch", "Other");
-        await mac.bus.joinChannel(other.html_url);
         await mac.bus.join({ name: "laptop" });
-        assert.deepEqual(statusComments().map((c) => c.body.split("\n")[0]), ["**from:** natefinch/laptop", "**from:** natefinch/laptop"]);
+        assert.deepEqual(statusComments().map((c) => c.body.split("\n")[0]), ["**from:** natefinch/laptop"]);
 
-        assert.match(await mac.bus.leaveChannel(other.html_url), /"Other"/);
-        assert.equal(statusComments().length, 1);
         assert.equal(await mac.bus.leave(), "natefinch/laptop");
         assert.equal(statusComments().length, 0);
         assert.equal(mac.bus.joined, false);
+    });
+
+    test("joining another channel leaves the current one", async () => {
+        const mac = await inChannel("natefinch", "mac");
+        const win = await inChannel("natefinch", "win");
+        const other = fake.addIssue("natefinch", "Other");
+
+        const result = await win.bus.joinChannel(other.html_url);
+        assert.equal(result.left, `"Release testing" (${channel.html_url})`);
+        assert.equal(win.bus.status().channel, `"Other" (${other.html_url})`);
+        const exit = fake.comments.find((c) => c.body === "**from:** natefinch/win\n**kind:** exit_channel");
+        assert.equal(exit?.issue, channel.number, "exit posted in the channel it left");
+        assert.deepEqual(statusComments().map((c) => [c.issue, c.body.split("\n")[0]]), [
+            [channel.number, "**from:** natefinch/mac"],
+            [other.number, "**from:** natefinch/win"],
+        ]);
+        await waitFor(() => mac.notes.some((n) => n.startsWith("👋 natefinch/win left")));
+
+        await mac.bus.send({ to: "natefinch/win", message: "are you still there?" });
+        await settle();
+        assert.equal(win.prompts.length, 0, "messages in the old channel no longer arrive");
+    });
+
+    test("a failed switch keeps the current channel", async () => {
+        const win = await inChannel("natefinch", "win");
+        await assert.rejects(win.bus.joinChannel("acme/channels#99"), /Can't access/);
+        assert.equal(win.bus.status().channel, `"Release testing" (${channel.html_url})`);
+        assert.equal(statusComments().length, 1);
+        assert.equal(fake.comments.filter((c) => c.body.includes("exit_channel")).length, 0);
+
+        // A late drop of a channel the session already switched away from leaves the new one alone.
+        const old = win.bus.state.channel;
+        const other = fake.addIssue("natefinch", "Other");
+        await win.bus.joinChannel(other.html_url);
+        await win.bus.dropChannel(old, { announce: false });
+        assert.equal(win.bus.status().channel, `"Other" (${other.html_url})`);
+        assert.ok(win.bus.source);
+    });
+
+    test("a channel that can't be reached at startup is retried on the next fetch", async () => {
+        const mac = await inChannel("natefinch", "mac");
+        await inChannel("natefinch", "win", { sessionId: "win-session" }).then((s) => s.bus.stop());
+        const github = new GitHub({ tokenProvider: async () => "tok-natefinch", apiUrl: fake.url });
+        const getIssue = github.getIssue.bind(github);
+        let failures = 2; // the connect and the fetch that ends it
+        github.getIssue = (...args) => (failures-- > 0 ? Promise.reject(Object.assign(new Error("Bad Gateway"), { status: 502 })) : getIssue(...args));
+        const restarted = makeSession("natefinch", "win-session", { github });
+        await restarted.bus.start();
+        assert.ok(restarted.logs.some((l) => /can't reach channel/.test(l)));
+        await assert.rejects(restarted.bus.send({ to: "*", message: "x" }), /Can't reach this session's channel/);
+
+        await restarted.bus.fetch();
+        await mac.bus.send({ to: "natefinch/win", message: "back?" });
+        await waitFor(() => restarted.prompts.length === 1);
+        assert.match(restarted.prompts[0], /back\?/);
+    });
+
+    test("saved state from several channels keeps the most recent one and leaves the rest", async () => {
+        const other = fake.addIssue("natefinch", "Other");
+        const oldHeartbeat = fake.addComment("natefinch", channel.number, "**from:** natefinch/win\n**kind:** heartbeat", "acme/channels");
+        const seen = fake.addComment("natefinch", other.number, "seen before the upgrade", "acme/channels");
+        const entry = (issue, statusCommentId) => ({ repo: "acme/channels", number: issue.number, title: issue.title, nodeId: issue.node_id, statusCommentId, heartReactionId: null });
+        new SessionStore("win-session", { COPILOT_HOME: home }).save({
+            version: 2,
+            name: "win",
+            trusted: ["alice"],
+            cursors: { [`acme/channels#${other.number}`]: { id: seen.id, createdAt: seen.created_at } },
+            channels: [entry(channel, oldHeartbeat.id), entry(other, null)],
+        });
+
+        const win = makeSession("natefinch", "win-session");
+        assert.equal(await win.bus.start(), true);
+        assert.equal(win.bus.status().channel, `"Other" (${other.html_url})`);
+        assert.deepEqual(win.bus.status().trusted, ["alice"]);
+        assert.ok(!fake.comments.includes(fake.comments.find((c) => c.id === oldHeartbeat.id)), "old heartbeat deleted");
+        assert.equal(fake.comments.find((c) => c.body.endsWith("exit_channel"))?.issue, channel.number);
+        assert.deepEqual(statusComments().map((c) => c.issue), [other.number]);
+        assert.ok(win.notes.some((n) => n.includes("one channel at a time") && n.includes("Release testing")));
+        await settle();
+        assert.equal(win.prompts.length, 0, "the cursor carried over, so nothing is redelivered");
+        const saved = new SessionStore("win-session", { COPILOT_HOME: home }).load();
+        assert.equal(saved.version, 3);
+        assert.equal(saved.channel.number, other.number);
+        assert.equal(saved.channels, undefined);
     });
 });
 
@@ -179,7 +259,7 @@ describe("messages", () => {
         const win = await inChannel("natefinch", "win");
         const linux = await inChannel("natefinch", "linux");
 
-        const sent = await mac.bus.send({ channel: channel.html_url, to: "natefinch/win", message: "run the windows tests" });
+        const sent = await mac.bus.send({ to: "natefinch/win", message: "run the windows tests" });
         assert.match(sent.id, /^m-[a-z0-9]{8}$/);
         assert.equal(lastComment().body, `**id:** ${sent.id}\n**from:** natefinch/mac\n**to:** natefinch/win\n**kind:** task\n\nrun the windows tests`);
         await waitFor(() => win.prompts.length === 1);
@@ -197,11 +277,11 @@ describe("messages", () => {
         const nate = await inChannel("natefinch", "mac");
         for (const s of [main, side]) s.bus.trust("natefinch", true);
 
-        await nate.bus.send({ channel: channel.html_url, to: "alice", message: "flaky test?" });
+        await nate.bus.send({ to: "alice", message: "flaky test?" });
         await waitFor(() => main.prompts.length === 1 && side.prompts.length === 1);
         assert.doesNotMatch(lastComment().body, /@/);
 
-        await nate.bus.send({ channel: channel.html_url, to: "*", message: "release is cut" });
+        await nate.bus.send({ to: "*", message: "release is cut" });
         await waitFor(() => main.prompts.length === 2 && side.prompts.length === 2);
         await settle();
         assert.equal(nate.prompts.length, 0);
@@ -220,16 +300,16 @@ describe("messages", () => {
         const alice = await inChannel("alice", "build");
         const nate = await inChannel("natefinch", "mac");
 
-        const first = await nate.bus.send({ channel: channel.html_url, to: "alice/build", message: "please deploy" });
+        const first = await nate.bus.send({ to: "alice/build", message: "please deploy" });
         await waitFor(() => alice.notes.length === 1);
         assert.match(alice.notes[0], new RegExp(`📨 ${first.id} from natefinch/mac in "Release testing".*please deploy.*not given to the agent`));
         await waitFor(() => reactionsOn(lastComment().id, "eyes").length === 1);
         assert.equal(alice.prompts.length, 0);
 
         alice.bus.trust("natefinch", true);
-        await nate.bus.send({ channel: channel.html_url, to: "alice/build", message: "please deploy now" });
+        await nate.bus.send({ to: "alice/build", message: "please deploy now" });
         await waitFor(() => alice.prompts.length === 1);
-        await nate.bus.send({ channel: channel.html_url, to: "alice/build", message: "fyi: deployed", kind: "notify" });
+        await nate.bus.send({ to: "alice/build", message: "fyi: deployed", kind: "notify" });
         await waitFor(() => alice.notes.length === 2);
         assert.doesNotMatch(alice.notes[1], /not given to the agent/);
         assert.equal(alice.prompts.length, 1);
@@ -238,21 +318,23 @@ describe("messages", () => {
     test("replies carry re with the message id and comment permalink, and are verified", async () => {
         const mac = await inChannel("natefinch", "mac");
         const win = await inChannel("natefinch", "win");
-        const question = await mac.bus.send({ channel: channel.html_url, to: "natefinch/win", message: "which build failed?" });
+        const question = await mac.bus.send({ to: "natefinch/win", message: "which build failed?" });
         await waitFor(() => win.prompts.length === 1);
 
-        await win.bus.send({ channel: channel.html_url, to: "natefinch/mac", message: "build 42", replyTo: question.url });
+        await win.bus.send({ to: "natefinch/mac", message: "build 42", replyTo: question.url });
         assert.match(lastComment().body, new RegExp(`\\*\\*re:\\*\\* \\[${question.id}\\]\\(${question.url.replace(/[.?]/g, "\\$&")}\\)`));
         await waitFor(() => mac.prompts.length === 1);
         assert.match(mac.prompts[0], new RegExp(`re="${question.id}"`));
 
-        const byId = await win.bus.send({ channel: channel.html_url, to: "natefinch/mac", message: "also 43", replyTo: question.id });
+        const byId = await win.bus.send({ to: "natefinch/mac", message: "also 43", replyTo: question.id });
         assert.match(lastComment().body, new RegExp(`\\[${question.id}\\]`));
         await waitFor(() => mac.prompts.length === 2);
         assert.ok(byId.id);
 
-        await assert.rejects(win.bus.send({ channel: channel.html_url, to: "*", message: "x", replyTo: "m-zzzzzzzz" }), /Can't find message/);
-        await assert.rejects(win.bus.send({ channel: channel.html_url, to: "*", message: "x", replyTo: "nope" }), /reply_to must be/);
+        await assert.rejects(win.bus.send({ to: "*", message: "x", replyTo: "m-zzzzzzzz" }), /Can't find message/);
+        await assert.rejects(win.bus.send({ to: "*", message: "x", replyTo: "nope" }), /reply_to must be/);
+        const elsewhere = "https://github.com/acme/channels/issues/99#issuecomment-1";
+        await assert.rejects(win.bus.send({ to: "*", message: "x", replyTo: elsewhere }), /is in another channel/);
 
         // A forged re (wrong id for the linked comment) is dropped with a note.
         const forged = `**id:** m-forged01\n**from:** natefinch/win\n**to:** natefinch/mac\n**re:** [m-99999999](${question.url})\n**kind:** task\n\nforged`;
@@ -262,15 +344,17 @@ describe("messages", () => {
         assert.match(mac.prompts[2], /doesn't match the linked comment/);
     });
 
-    test("sending needs a joined channel and valid recipients, and reports who isn't listening", async () => {
-        const nate = await inChannel("natefinch", "mac");
-        const other = fake.addIssue("natefinch", "Not joined");
-        await assert.rejects(nate.bus.send({ to: "*", message: "x" }), /Messages go through channels/);
-        await assert.rejects(nate.bus.send({ channel: other.html_url, to: "*", message: "x" }), /isn't in that channel/);
-        await assert.rejects(nate.bus.send({ channel: channel.html_url, to: "natefinch/mac", message: "x" }), /itself/);
-        await assert.rejects(nate.bus.send({ channel: channel.html_url, to: "@alice", message: "x" }), /no @/);
+    test("sending needs a channel and valid recipients, and reports who isn't listening", async () => {
+        const loner = makeSession("natefinch", "loner");
+        await loner.bus.join({ name: "loner" });
+        await assert.rejects(loner.bus.send({ to: "*", message: "x" }), /isn't in a channel/);
+        await assert.rejects(loner.bus.history(), /isn't in a channel/);
 
-        const result = await nate.bus.send({ channel: channel.html_url, to: "alice/ghost, bob, *", message: "hi" });
+        const nate = await inChannel("natefinch", "mac");
+        await assert.rejects(nate.bus.send({ to: "natefinch/mac", message: "x" }), /itself/);
+        await assert.rejects(nate.bus.send({ to: "@alice", message: "x" }), /no @/);
+
+        const result = await nate.bus.send({ to: "alice/ghost, bob, *", message: "hi" });
         assert.deepEqual(result.notes, [
             "alice/ghost isn't listening in this channel right now. If it's joined but offline, it gets the message when it reconnects.",
             "bob has no sessions listening in this channel right now.",
@@ -283,28 +367,30 @@ describe("presence", () => {
     test("list shows sessions with fresh heartbeats", async () => {
         const mac = await inChannel("natefinch", "mac");
         await inChannel("alice", "build");
-        const [listed] = await mac.bus.list();
+        const listed = await mac.bus.list();
         assert.equal(listed.label, `"Release testing" (${channel.html_url})`);
         assert.deepEqual(listed.sessions, [
             { address: "alice/build", self: false },
             { address: "natefinch/mac", self: true },
         ]);
-        const future = makeSession("bob", "observer", { now: () => Date.now() + 60 * 60_000 });
-        await future.bus.join({ name: "observer" });
-        assert.deepEqual((await future.bus.list({ channel: channel.html_url }))[0].sessions, [], "stale hearts are offline");
+        const future = await inChannel("bob", "observer", { options: { now: () => Date.now() + 60 * 60_000 } });
+        assert.deepEqual((await future.bus.list()).sessions, [], "stale hearts are offline");
+        const loner = makeSession("bob", "loner");
+        await loner.bus.join({ name: "loner" });
+        assert.equal(await loner.bus.list(), null);
     });
 
     test("heartbeats re-add ❤️ and recreate a deleted status comment", async () => {
         const mac = await inChannel("natefinch", "mac");
         const [status] = statusComments();
         const before = reactionsOn(status.id, "heart")[0].id;
-        await mac.bus.heartbeatAll();
+        await mac.bus.refreshHeartbeat();
         const after = reactionsOn(status.id, "heart");
         assert.equal(after.length, 1);
         assert.notEqual(after[0].id, before);
 
         fake.comments.splice(fake.comments.indexOf(status), 1);
-        await mac.bus.heartbeatAll();
+        await mac.bus.refreshHeartbeat();
         const [recreated] = statusComments();
         assert.notEqual(recreated.id, status.id);
         assert.equal(reactionsOn(recreated.id, "heart").length, 1);
@@ -314,7 +400,7 @@ describe("presence", () => {
         const mac = await inChannel("natefinch", "mac");
         const win = await inChannel("natefinch", "win", { sessionId: "win-session" });
         win.bus.stop();
-        for (let i = 1; i <= 23; i++) await mac.bus.send({ channel: channel.html_url, to: "natefinch/win", message: `missed ${i}` });
+        for (let i = 1; i <= 23; i++) await mac.bus.send({ to: "natefinch/win", message: `missed ${i}` });
 
         const restarted = makeSession("natefinch", "win-session");
         assert.equal(await restarted.bus.start(), true);
@@ -329,7 +415,7 @@ describe("presence", () => {
         const deadAlive = () => ({ live: false, setIssues() {}, start() {}, stop() {} });
         const mac = await inChannel("natefinch", "mac");
         const win = await inChannel("natefinch", "win", { options: { createAlive: deadAlive, fallbackPollMs: 50 } });
-        await mac.bus.send({ channel: channel.html_url, to: "natefinch/win", message: "polled" });
+        await mac.bus.send({ to: "natefinch/win", message: "polled" });
         await waitFor(() => win.prompts.length === 1);
         assert.equal(win.bus.status().push, "polling");
     });
@@ -368,20 +454,22 @@ describe("leaving and closed channels", () => {
     test("leaving posts exit_channel; others see a note, not a prompt", async () => {
         const mac = await inChannel("natefinch", "mac");
         const win = await inChannel("natefinch", "win");
-        const other = fake.addIssue("natefinch", "Other");
-        await win.bus.joinChannel(other.html_url);
 
-        await win.bus.leaveChannel(channel.html_url);
+        assert.equal(await win.bus.leaveChannel(), `"Release testing" (${channel.html_url})`);
+        assert.equal(await win.bus.leaveChannel(), null);
         const exit = fake.comments.find((c) => c.body === "**from:** natefinch/win\n**kind:** exit_channel");
         assert.ok(exit, "exit message posted");
         assert.equal(exit.issue, channel.number);
         await waitFor(() => mac.notes.some((n) => n === `👋 natefinch/win left "Release testing" (${channel.html_url}).`));
         assert.equal(mac.prompts.length, 0);
-        assert.equal(statusComments().length, 2, "win's heartbeat in the first channel is gone");
+        assert.equal(statusComments().length, 1, "win's heartbeat is gone");
+        assert.equal(win.bus.status().channel, null);
 
         await win.bus.leave();
+        assert.equal(fake.comments.filter((c) => c.body.endsWith("**kind:** exit_channel")).length, 1, "no second exit without a channel");
+        await mac.bus.leave();
         assert.equal(fake.comments.filter((c) => c.body.endsWith("**kind:** exit_channel")).length, 2);
-        assert.equal(statusComments().length, 1);
+        assert.equal(statusComments().length, 0);
         await settle();
         assert.equal(win.notes.filter((n) => n.startsWith("👋")).length, 0, "no note for your own exit");
     });
@@ -390,7 +478,7 @@ describe("leaving and closed channels", () => {
         const mac = await inChannel("natefinch", "mac");
         fake.closeIssue(channel.number);
         await waitFor(() => mac.notes.some((n) => n.startsWith("📪") && n.includes("was closed")));
-        assert.deepEqual(mac.bus.status().channels, []);
+        assert.equal(mac.bus.status().channel, null);
         assert.equal(statusComments().length, 0);
         assert.equal(fake.comments.filter((c) => c.body.includes("exit_channel")).length, 0);
         await assert.rejects(mac.bus.joinChannel(channel.html_url), /is closed/);
@@ -401,7 +489,7 @@ describe("leaving and closed channels", () => {
         fake.closeIssue(channel.number);
         const restarted = makeSession("natefinch", "win-session");
         await restarted.bus.start();
-        assert.deepEqual(restarted.bus.status().channels, []);
+        assert.equal(restarted.bus.status().channel, null);
         assert.ok(restarted.notes.some((n) => n.includes("was closed")));
     });
 });
@@ -410,12 +498,12 @@ describe("history, receipts, and limits", () => {
     test("peer_history returns recent messages, oldest first, marking untrusted senders", async () => {
         const mac = await inChannel("natefinch", "mac");
         const bob = await inChannel("bob", "helper");
-        await mac.bus.send({ channel: channel.html_url, to: "*", message: "first", kind: "notify" });
-        await bob.bus.send({ channel: channel.html_url, to: "natefinch/mac", message: "from bob" });
+        await mac.bus.send({ to: "*", message: "first", kind: "notify" });
+        await bob.bus.send({ to: "natefinch/mac", message: "from bob" });
         fake.addComment("natefinch", channel.number, "x".repeat(5000), "acme/channels");
-        await bob.bus.leaveChannel(channel.html_url);
+        await bob.bus.leaveChannel();
 
-        const all = await mac.bus.history({ channel: channel.html_url });
+        const all = await mac.bus.history();
         assert.match(all, /^"Release testing" \(.+\): all 4 messages, oldest first\./);
         assert.doesNotMatch(all, /heartbeat/);
         assert.match(all, /from="natefinch\/mac" to="\*" kind="notify" at="[^"]+" trusted="true">\nfirst/);
@@ -423,7 +511,7 @@ describe("history, receipts, and limits", () => {
         assert.match(all, /x{4000}… \(truncated; see the comment\)/);
         assert.match(all, /\(bob\/helper left the channel at /);
 
-        const last = await mac.bus.history({ channel: channel.html_url, limit: 1 });
+        const last = await mac.bus.history({ limit: 1 });
         assert.match(last, /the last 1 of 4 messages/);
         assert.doesNotMatch(last, />\nfirst\n|from bob/);
         assert.match(last, /\(bob\/helper left the channel at /);
@@ -435,23 +523,23 @@ describe("history, receipts, and limits", () => {
         const alice = await inChannel("alice", "build");
         alice.bus.trust("natefinch", true);
 
-        const sent = await mac.bus.send({ channel: channel.html_url, to: "natefinch/win, alice/build", message: "both of you" });
+        const sent = await mac.bus.send({ to: "natefinch/win, alice/build", message: "both of you" });
         await waitFor(() => mac.notes.filter((n) => n.startsWith("👀")).length === 2);
         assert.deepEqual(mac.notes.filter((n) => n.startsWith("👀")).sort(), [
             `👀 alice/build read ${sent.id} in "Release testing" (${channel.html_url}).`,
             `👀 natefinch/win read ${sent.id} in "Release testing" (${channel.html_url}).`,
         ]);
 
-        await mac.bus.send({ channel: channel.html_url, to: "*", message: "everyone" });
+        await mac.bus.send({ to: "*", message: "everyone" });
         await settle();
-        assert.equal(mac.bus.receipts.get(`acme/channels#${channel.number}`)?.size ?? 0, 0, "broadcasts aren't tracked");
+        assert.equal(mac.bus.receipts.size, 0, "broadcasts aren't tracked");
     });
 
     test("messages over GitHub's comment limit are rejected", async () => {
         const mac = await inChannel("natefinch", "mac");
         const before = fake.comments.length;
         await assert.rejects(
-            mac.bus.send({ channel: channel.html_url, to: "*", message: "y".repeat(65_500) }),
+            mac.bus.send({ to: "*", message: "y".repeat(65_500) }),
             /too long: 65,5\d\d characters with headers.*limited to 65,536.*gist/
         );
         assert.equal(fake.comments.length, before);

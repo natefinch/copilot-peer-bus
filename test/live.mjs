@@ -60,7 +60,7 @@ try {
 
     const login = a.bus.me.login;
     let sentAt = Date.now();
-    const question = await a.bus.send({ channel: channel.html_url, to: `${login}/${b.name}`, message: "live message" });
+    const question = await a.bus.send({ to: `${login}/${b.name}`, message: "live message" });
     await waitFor(() => b.prompts.length === 1);
     console.log(`message: delivered ${b.prompts[0].at - sentAt}ms after send started`);
     assert.match(b.prompts[0].prompt, new RegExp(`id="${question.id}"`));
@@ -75,12 +75,12 @@ try {
     console.log("read receipt: 👀 present");
 
     sentAt = Date.now();
-    await b.bus.send({ channel: channel.html_url, to: `${login}/${a.name}`, message: "live reply", replyTo: question.id });
+    await b.bus.send({ to: `${login}/${a.name}`, message: "live reply", replyTo: question.id });
     await waitFor(() => a.prompts.length === 1);
     console.log(`reply: delivered ${a.prompts[0].at - sentAt}ms after send started`);
     assert.match(a.prompts[0].prompt, new RegExp(`re="${question.id}"`));
 
-    const [listed] = await a.bus.list({ channel: channel.html_url });
+    const listed = await a.bus.list();
     assert.deepEqual(listed.sessions.map((s) => s.address).sort(), [`${login}/${a.name}`, `${login}/${b.name}`].sort());
     console.log("PASS");
 } finally {
